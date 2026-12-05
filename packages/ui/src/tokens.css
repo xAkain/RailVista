@@ -1,0 +1,68 @@
+/* RailVista Design System Tokens v1.0 */
+:root {
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --surface-muted: #f7f8fa;
+  --text-primary: #111827;
+  --text-secondary: #667085;
+  --text-muted: #98a2b3;
+  --border: #e5e7eb;
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
+  --success: #16845b;
+  --success-soft: #ecfdf5;
+  --warning: #b7791f;
+  --warning-soft: #fffbeb;
+  --danger: #d92d20;
+  --danger-soft: #fef2f2;
+  --info: #2875c7;
+  --info-soft: #eff6ff;
+
+  /* Map palette (dark by default regardless of app theme) */
+  --map-bg: #0c121b;
+  --map-land: #101722;
+  --map-water: #192435;
+  --map-road-minor: #1d2633;
+  --map-road-major: #2a3647;
+  --map-route-remaining: #5d6e87;
+  --map-route-completed: #3b82f6;
+  --map-route-glow: rgba(59, 130, 246, 0.35);
+  --map-station-next: #f59e0b;
+
+  /* Shape & spacing */
+  --radius-card: 12px;
+  --radius-panel: 16px;
+  --radius-pill: 9999px;
+}
+
+[data-theme="dark"] {
+  --bg: #101318;
+  --surface: #181d24;
+  --surface-muted: #202630;
+  --text-primary: #f5f7fa;
+  --text-secondary: #b2bac6;
+  --text-muted: #8792a2;
+  --border: #303844;
+  --accent: #78a6ff;
+  --accent-soft: rgba(120, 166, 255, 0.14);
+  --success: #49c18a;
+  --success-soft: rgba(73, 193, 138, 0.14);
+  --warning: #e8b45a;
+  --warning-soft: rgba(232, 180, 90, 0.14);
+  --danger: #ff8178;
+  --danger-soft: rgba(255, 129, 120, 0.14);
+  --info: #83b7f5;
+  --info-soft: rgba(131, 183, 245, 0.14);
+}
+
+.rv-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rv-motion-pulse,
+  .rv-skeleton {
+    animation: none !important;
+    transition: none !important;
+  }
+}
