@@ -233,6 +233,27 @@ export class JourneyService {
     const live = liveResult?.live ?? null;
     const freshness = live ? classifyFreshness(live.lastUpdatedAt) : "unavailable";
 
+    // Merge live stop updates (actuals, estimates, platforms, status) onto schedule stops
+    const stopUpdateBySeq = new Map<number, Partial<JourneyStop>>();
+    for (const upd of live?.stopUpdates ?? []) {
+      if (upd.sequence != null) {
+        stopUpdateBySeq.set(upd.sequence, upd);
+      }
+    }
+    const mergedStops: JourneyStop[] = schedule.stops.map((stop) => {
+      const upd = stopUpdateBySeq.get(stop.sequence);
+      if (!upd) return stop;
+      return {
+        ...stop,
+        ...upd,
+        station: stop.station,
+        sequence: stop.sequence,
+      };
+    });
+    if (route) {
+      route = { ...route, stops: mergedStops };
+    }
+
     // Resolve position following strict priority hierarchy
     let position: TrainPosition | null = live?.position ?? null;
     if (position && !validateCoordinate(position.coordinate) && route && live?.coveredKm != null) {
@@ -246,9 +267,9 @@ export class JourneyService {
     }
 
     const currentStop =
-      schedule.stops.find((s) => s.sequence === live?.currentStopSequence) ?? null;
+      mergedStops.find((s) => s.sequence === live?.currentStopSequence) ?? null;
     const nextStop =
-      schedule.stops.find((s) => s.sequence === live?.nextStopSequence) ?? null;
+      mergedStops.find((s) => s.sequence === live?.nextStopSequence) ?? null;
 
     if (!position && currentStop?.station.coordinate) {
       position = {
