@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "description": "RailVista \u2014 Map-first live train journey companion for Indian passenger rail",
   "scripts": {
-    "dev": "pnpm --parallel --filter ./apps/* dev",
-    "dev:api": "pnpm --filter @railvista/api dev",
-    "dev:web": "pnpm --filter @railvista/web dev",
+    "dev": "pnpm build:libs && pnpm --parallel --filter \"./apps/*\" dev",
+    "dev:api": "pnpm build:libs && pnpm --filter @railvista/api dev",
+    "dev:web": "pnpm build:libs && pnpm --filter @railvista/web dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm build:libs && pnpm -r typecheck",
     "test": "vitest run",
@@ -14,7 +14,8 @@
     "test:coverage": "vitest run --coverage",
     "verify": "pnpm typecheck && pnpm test && pnpm build",
     "format:check": "echo \"No formatter configured yet\"",
-    "build:libs": "pnpm --filter './packages/*' -r --workspace-concurrency=1 build"
+    "build:libs": "pnpm --filter './packages/*' -r --workspace-concurrency=1 build",
+    "dev:libs": "pnpm --filter \"./packages/*\" -r --parallel exec tsc -p tsconfig.json --watch --preserveWatchOutput"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

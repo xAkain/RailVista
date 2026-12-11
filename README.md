@@ -10,8 +10,20 @@ domain rules and geo helpers.
 corepack enable            # pnpm 9
 pnpm install
 cp .env.example .env       # optional; sensible dev defaults apply
-pnpm dev                   # API on :4000, web on :3000
+pnpm dev                   # builds packages/*, then API :4000 + web :3000
 ```
+
+Open <http://localhost:3000> and try train **12952** — that fixture is loaded
+with the API in fixture mode, so nothing else is required.
+
+`pnpm dev` compiles `packages/*` once before starting the apps. **Both** apps
+resolve the shared packages through their built `dist/` entrypoints, so a clean
+clone must build them first — without that step the API dies with
+`ERR_MODULE_NOT_FOUND` and every web page 500s with
+`Module not found: Can't resolve '@railvista/domain'`.
+
+If you are editing a shared package, run `pnpm dev:libs` in a second terminal to
+rebuild it on change.
 
 The API runs in **fixture mode by default** (`USE_MOCK_PROVIDERS` is unset →
 `true`): every train, route, elevation profile and nearby place comes from
@@ -38,9 +50,10 @@ fallback parser for older runtimes).
 ## Scripts
 
 ```bash
-pnpm dev        # both apps, watch mode
-pnpm dev:api    # API only
-pnpm dev:web    # web only
+pnpm dev        # build packages/*, then both apps in watch mode
+pnpm dev:api    # API only (also builds packages/* first)
+pnpm dev:web    # web only (also builds packages/* first)
+pnpm dev:libs   # rebuild packages/* on change, for package iteration
 pnpm test       # vitest (93 tests across API services, adapters and packages)
 pnpm build:libs # emit declaration output for the shared packages only
 pnpm typecheck  # build:libs, then tsc --noEmit for every workspace package
