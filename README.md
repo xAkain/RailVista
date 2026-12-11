@@ -41,14 +41,21 @@ fallback parser for older runtimes).
 pnpm dev        # both apps, watch mode
 pnpm dev:api    # API only
 pnpm dev:web    # web only
-pnpm test       # vitest (84 tests across API services, adapters and packages)
-pnpm typecheck  # tsc --noEmit for every workspace package
+pnpm test       # vitest (93 tests across API services, adapters and packages)
+pnpm build:libs # emit declaration output for the shared packages only
+pnpm typecheck  # build:libs, then tsc --noEmit for every workspace package
 pnpm build      # build packages first, then both apps
 pnpm verify     # typecheck + test + build (what CI runs)
 ```
 
-Tests resolve workspace packages to their TypeScript sources, so `pnpm test`
-works on a fresh clone without running `pnpm build` first.
+Two ordering notes, both handled for you:
+
+- **Tests** resolve the workspace packages to their TypeScript sources (see
+  `vitest.config.ts`), so `pnpm test` works on a fresh clone with no prior build.
+- **Typecheck** needs the shared packages to have emitted their `.d.ts` files,
+  because `packages/*` reference each other through their built entrypoints.
+  `pnpm typecheck` therefore runs `build:libs` first; a bare `tsc` in a
+  sub-package on a clean clone would fail to resolve `@railvista/contracts`.
 
 ## API surface
 
