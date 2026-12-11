@@ -12,39 +12,111 @@ import type {
   TrainSearchResult,
 } from "@railvista/contracts";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:4000/api/v1";
+const DEFAULT_API_BASE = "http://localhost:4000/api/v1";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? DEFAULT_API_BASE;
+
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 export class ApiClientError extends Error {
   constructor(
     public readonly code: string,
     message: string,
-    public readonly retryable: boolean
+    public readonly retryable: boolean,
+    public readonly status?: number
   ) {
     super(message);
     this.name = "ApiClientError";
   }
 }
 
-async function fetchApi<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
+async function readJsonBody(res: Response): Promise<unknown> {
+  if (res.status === 204 || res.headers.get("content-length") === "0") {
+    return null;
+  }
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!contentType.includes("json")) {
+    // e.g. an HTML error page from a proxy: do not attempt to parse it.
+    await res.text().catch(() => undefined);
+    return null;
+  }
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
-  const json = (await res.json()) as ApiResponse<T> | ApiErrorResponse;
-  if (!res.ok || "error" in json) {
-    const err = "error" in json ? json.error : null;
+function isApiErrorResponse(value: unknown): value is ApiErrorResponse {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "error" in value &&
+    typeof (value as { error?: unknown }).error === "object"
+  );
+}
+
+function isApiResponse(value: unknown): value is ApiResponse<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "data" in value &&
+    "meta" in value
+  );
+}
+
+async function fetchApi<T>(path: string, init?: RequestInit): Promise<T> {
+  const { signal: callerSignal, ...rest } = init ?? {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...rest,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch {
+    // Network failure, DNS failure, CORS rejection or timeout.
     throw new ApiClientError(
-      err?.code ?? "UPSTREAM_UNAVAILABLE",
-      err?.message ?? "Request failed",
-      err?.retryable ?? res.status >= 500
+      "UPSTREAM_UNAVAILABLE",
+      "Could not reach the RailVista API. Check that the API server is running and reachable.",
+      true
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const body = await readJsonBody(res);
+
+  if (!res.ok || isApiErrorResponse(body)) {
+    const err = isApiErrorResponse(body) ? body.error : null;
+    throw new ApiClientError(
+      err?.code ?? (res.status === 404 ? "NOT_FOUND" : "UPSTREAM_UNAVAILABLE"),
+      err?.message ?? `Request failed with status ${res.status}`,
+      err?.retryable ?? (res.status >= 500 || res.status === 429),
+      res.status
     );
   }
-  return json.data;
+
+  if (!isApiResponse(body)) {
+    throw new ApiClientError(
+      "UPSTREAM_UNAVAILABLE",
+      "The API returned an unexpected response shape.",
+      true,
+      res.status
+    );
+  }
+
+  return body.data as T;
 }
 
 export function searchTrainsApi(
@@ -74,6 +146,13 @@ export function refreshJourneyApi(journeyId: string): Promise<JourneyView> {
     method: "POST",
     body: JSON.stringify({ force: false }),
   });
+}
+
+export function getJourneyLiveSnapshotApi(
+  journeyId: string,
+  signal?: AbortSignal
+): Promise<JourneyView> {
+  return fetchApi(`/journeys/${encodeURIComponent(journeyId)}/live`, { signal });
 }
 
 export function getJourneyAnalyticsApi(

@@ -48,7 +48,11 @@ describe("@railvista/api", () => {
     });
     expect(analyticsRes.statusCode).toBe(200);
     expect(analyticsRes.json().data.elevation.samples.length).toBeGreaterThan(5);
-    expect(analyticsRes.json().data.delay.trend).toBe("improving");
+    // Delay trend is computed only from genuinely observed snapshots. A brand
+    // new journey therefore reports "insufficient_data" rather than a trend
+    // fabricated from synthetic backdated samples.
+    expect(analyticsRes.json().data.delay.trend).toBe("insufficient_data");
+    expect(analyticsRes.json().data.delay.samples.length).toBeLessThan(3);
 
     const weatherRes = await ctx.app.inject({
       method: "GET",
@@ -95,6 +99,28 @@ describe("@railvista/api", () => {
     expect(resolveRes.statusCode).toBe(200);
     expect(resolveRes.json().data.journey.run.train.number).toBe("12952");
 
+    // Anonymous revocation must be rejected (regression: omitting the header
+    // used to bypass the ownership check entirely).
+    const anonymousRevoke = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/v1/shares/${token}`,
+    });
+    expect(anonymousRevoke.statusCode).toBe(401);
+
+    // A different session must not be able to revoke someone else's link.
+    const foreignRevoke = await ctx.app.inject({
+      method: "DELETE",
+      url: `/api/v1/shares/${token}`,
+      headers: { "x-session-id": "sess_other" },
+    });
+    expect(foreignRevoke.statusCode).toBe(403);
+
+    const stillLive = await ctx.app.inject({
+      method: "GET",
+      url: `/api/v1/shares/${token}`,
+    });
+    expect(stillLive.statusCode).toBe(200);
+
     const revokeRes = await ctx.app.inject({
       method: "DELETE",
       url: `/api/v1/shares/${token}`,
@@ -128,5 +154,61 @@ describe("@railvista/api", () => {
     unsub1();
     unsub2();
     expect(ctx.trackingService.getActiveTrackerCount()).toBe(0);
+  });
+
+  it("scopes CORS headers to allowed origins", async () => {
+    const allowed = await ctx.app.inject({
+      method: "GET",
+      url: "/api/v1/trains/search?q=12952",
+      headers: { origin: "http://localhost:3000" },
+    });
+    expect(allowed.statusCode).toBe(200);
+    expect(allowed.headers["access-control-allow-origin"]).toBe("http://localhost:3000");
+
+    const blocked = await ctx.app.inject({
+      method: "GET",
+      url: "/api/v1/trains/search?q=12952",
+      headers: { origin: "https://evil.example" },
+    });
+    // The request still succeeds server-side, but no CORS grant is issued.
+    expect(blocked.headers["access-control-allow-origin"]).toBeUndefined();
+  });
+
+  it("exposes dependency state from /health", async () => {
+    const res = await ctx.app.inject({ method: "GET", url: "/health" });
+    expect(res.statusCode).toBe(200);
+    const data = res.json().data;
+    expect(data.storage).toBe("in_memory");
+    expect(data.mode).toBe("fixture");
+    expect(data.providers.train).toBe("fixture");
+  });
+
+  it("validates account write payloads behind an identity header", async () => {
+    const anonymous = await ctx.app.inject({ method: "GET", url: "/api/v1/me" });
+    expect(anonymous.statusCode).toBe(401);
+
+    const invalid = await ctx.app.inject({
+      method: "POST",
+      url: "/api/v1/me/favourites",
+      headers: { "x-user-id": "user-1" },
+      payload: { trainNumber: "" },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json().error.code).toBe("VALIDATION_ERROR");
+
+    const valid = await ctx.app.inject({
+      method: "POST",
+      url: "/api/v1/me/favourites",
+      headers: { "x-user-id": "user-1" },
+      payload: {
+        trainNumber: "12952",
+        trainName: "Rajdhani",
+        origin: { code: "NDLS", name: "New Delhi" },
+        destination: { code: "MMCT", name: "Mumbai Central" },
+        addedAt: new Date().toISOString(),
+      },
+    });
+    expect(valid.statusCode).toBe(200);
+    expect(valid.json().data.items).toHaveLength(1);
   });
 });

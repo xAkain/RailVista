@@ -33,6 +33,7 @@ import {
 } from "@railvista/geo";
 import type { AppConfig } from "../../config.js";
 import type { MemoryCacheStore } from "../cache/cache-store.js";
+import { TtlMap } from "../cache/ttl-map.js";
 import type {
   ElevationProvider,
   GeoFeatureProvider,
@@ -55,9 +56,22 @@ export function parseJourneyId(
   return { trainNumber: match[1]!, journeyDate: match[2]! };
 }
 
+/** Delay history is capped per journey and expires with the journey day. */
+const DELAY_HISTORY_MAX = 2_000;
+const DELAY_HISTORY_TTL_MS = 48 * 3600_000;
+/** Elevation profiles are keyed by route hash and are reusable across runs. */
+const ELEVATION_CACHE_MAX = 500;
+const ELEVATION_CACHE_TTL_MS = 7 * 24 * 3600_000;
+
 export class JourneyService {
-  private readonly delayHistory = new Map<string, DelaySample[]>();
-  private readonly elevationCache = new Map<string, ElevationSample[]>();
+  private readonly delayHistory = new TtlMap<DelaySample[]>({
+    maxEntries: DELAY_HISTORY_MAX,
+    sweepIntervalMs: 10 * 60_000,
+  });
+  private readonly elevationCache = new TtlMap<ElevationSample[]>({
+    maxEntries: ELEVATION_CACHE_MAX,
+    sweepIntervalMs: 30 * 60_000,
+  });
 
   constructor(
     private readonly config: AppConfig,
@@ -96,9 +110,14 @@ export class JourneyService {
     return schedule;
   }
 
-  async getRouteCached(trainNumber: string, stops: JourneyStop[]): Promise<JourneyRoute> {
+  async getRouteCached(
+    trainNumber: string,
+    stops: JourneyStop[],
+    journeyDate?: string
+  ): Promise<JourneyRoute> {
     const num = normalizeTrainNumber(trainNumber);
-    const key = `route:${num}`;
+    // A run on a different date may be diverted: key by date, not just train.
+    const key = journeyDate ? `route:${num}:${journeyDate}` : `route:${num}`;
     const cached = this.cache.get<JourneyRoute>(key);
     if (cached && cached.state === "hit") return cached.value;
 
@@ -179,31 +198,23 @@ export class JourneyService {
   }
 
   private recordDelaySample(journeyId: string, live: ProviderLiveRun): void {
-    if (live.delayMinutes == null) return;
-    const list = this.delayHistory.get(journeyId) ?? this.seedInitialDelaySamples(live);
+    if (live.delayMinutes == null || !Number.isFinite(live.delayMinutes)) return;
+    // Only genuinely observed samples are recorded. Earlier versions seeded
+    // synthetic "3h/2h/1h ago" points that made every run look like it was
+    // improving; a run with fewer than three real samples now reports
+    // "insufficient_data" instead of inventing a trend.
+    const list = this.delayHistory.get(journeyId) ?? [];
     const observedAt = live.lastUpdatedAt ?? new Date().toISOString();
     const last = list[list.length - 1];
-    if (!last || last.observedAt !== observedAt) {
-      list.push({
-        observedAt,
-        delayMinutes: live.delayMinutes,
-      });
-      if (list.length > 60) list.shift();
-      this.delayHistory.set(journeyId, list);
+    if (last && last.observedAt === observedAt) {
+      return;
     }
-  }
-
-  private seedInitialDelaySamples(live: ProviderLiveRun): DelaySample[] {
-    if (live.delayMinutes == null) return [];
-    const baseTime = live.lastUpdatedAt
-      ? new Date(live.lastUpdatedAt).getTime()
-      : Date.now();
-    const d = live.delayMinutes;
-    return [
-      { observedAt: new Date(baseTime - 3 * 3600_000).toISOString(), delayMinutes: d + 8 },
-      { observedAt: new Date(baseTime - 2 * 3600_000).toISOString(), delayMinutes: d + 5 },
-      { observedAt: new Date(baseTime - 1 * 3600_000).toISOString(), delayMinutes: d + 2 },
-    ];
+    list.push({
+      observedAt,
+      delayMinutes: live.delayMinutes,
+    });
+    if (list.length > 60) list.shift();
+    this.delayHistory.set(journeyId, list, DELAY_HISTORY_TTL_MS);
   }
 
   async getJourneyView(
@@ -217,7 +228,7 @@ export class JourneyService {
 
     let route: JourneyRoute | null = null;
     try {
-      route = await this.getRouteCached(num, schedule.stops);
+      route = await this.getRouteCached(num, schedule.stops, journeyDate);
     } catch {
       route = null;
     }
@@ -328,7 +339,14 @@ export class JourneyService {
         schedule: "available",
         route: route ? "available" : "unavailable",
         weather: "not_requested",
-        elevation: route && this.elevationCache.has(route.routeHash) ? "available" : "pending",
+        // Elevation is computed on demand by /analytics. Until it has been
+        // requested it is "not_requested"; only a completed computation makes
+        // it "available", so the UI never shows a spinner for data nobody asked for.
+        elevation: route
+          ? this.elevationCache.has(route.routeHash)
+            ? "available"
+            : "not_requested"
+          : "unavailable",
         places: "not_requested",
       },
     };
@@ -343,7 +361,7 @@ export class JourneyService {
     const parsed = parseJourneyId(journeyId);
     if (!parsed) throw new Error("Invalid journeyId");
     const schedule = await this.getScheduleCached(parsed.trainNumber);
-    return this.getRouteCached(parsed.trainNumber, schedule.stops);
+    return this.getRouteCached(parsed.trainNumber, schedule.stops, parsed.journeyDate);
   }
 
   async getAnalytics(journeyId: string): Promise<JourneyAnalytics> {
@@ -363,7 +381,7 @@ export class JourneyService {
           points,
           this.config.opentopographyDataset
         );
-        this.elevationCache.set(route.routeHash, elevationSamples);
+        this.elevationCache.set(route.routeHash, elevationSamples, ELEVATION_CACHE_TTL_MS);
       }
     }
 
