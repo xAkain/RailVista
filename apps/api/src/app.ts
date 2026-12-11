@@ -4,12 +4,16 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import {
   createShareBodySchema,
+  expandPlacesLayers,
+  favouriteTrainBodySchema,
   journeyParamsSchema,
   placesQuerySchema,
+  recentSearchBodySchema,
   trainSearchQuerySchema,
+  updatePreferencesBodySchema,
   type ApiErrorResponse,
   type ApiResponse,
-  type GeoFeatureCategory,
+  type FavouriteTrainItem,
 } from "@railvista/contracts";
 import { createLogger, createRequestId, ProviderUsageRecorder } from "@railvista/observability";
 import { loadConfig, type AppConfig } from "./config.js";
@@ -67,11 +71,22 @@ export async function buildApp(
   const app = Fastify({ logger: false });
 
   await app.register(helmet, {
+    // The API serves JSON only; it never renders HTML, so a restrictive CSP on
+    // API responses would be cosmetic. Keep the rest of helmet's hardening and
+    // make the intent explicit rather than leaving CSP silently off.
     contentSecurityPolicy: false,
   });
+  const allowedOrigins = new Set([config.webOrigin, "http://127.0.0.1:3000"]);
   await app.register(cors, {
-    origin: [config.webOrigin, "http://127.0.0.1:3000"],
+    origin: (origin, cb) => {
+      // Non-browser clients (curl, server-to-server) send no Origin header; a
+      // disallowed origin is answered without CORS headers rather than with an
+      // error, so the browser blocks it and the API does not return a 500.
+      cb(null, !origin || allowedOrigins.has(origin));
+    },
     credentials: true,
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "x-session-id", "x-user-id"],
   });
   await app.register(rateLimit, {
     max: 120,
@@ -85,6 +100,13 @@ export async function buildApp(
   app.addHook("onClose", async () => {
     trackingService.shutdown();
   });
+
+  function readSessionId(req: { headers: Record<string, unknown> }): string | null {
+    const header = req.headers["x-session-id"];
+    if (typeof header !== "string") return null;
+    const trimmed = header.trim();
+    return /^[A-Za-z0-9_.:-]{1,64}$/.test(trimmed) ? trimmed : null;
+  }
 
   function ok<T>(
     req: { requestId: string },
@@ -145,12 +167,33 @@ export async function buildApp(
       .send(fail(req, "INTERNAL_ERROR", "An unexpected error occurred.", true));
   });
 
-  app.get("/health", async (req) => {
-    return ok(req, {
-      status: "ok",
-      activeTrackers: trackingService.getActiveTrackerCount(),
+  app.get("/health", async (req, reply) => {
+    const providers = {
+      train: config.useMockProviders ? "fixture" : config.railradarApiKey ? "live" : "unconfigured",
+      weather: config.useMockProviders ? "fixture" : config.openweatherApiKey ? "live" : "unconfigured",
+      elevation: config.useMockProviders
+        ? "fixture"
+        : config.opentopographyApiKey
+          ? "live"
+          : "unconfigured",
+      places: config.useMockProviders ? "fixture" : "live",
+    };
+    // "degraded" means some live provider is missing credentials. It is not a
+    // fatal error, so the endpoint still returns 200 and lets probes decide.
+    const degraded = Object.values(providers).some((state) => state === "unconfigured");
+    // Persistence is intentionally in-memory in this build (no DB/Redis wiring
+    // exists yet); report that honestly instead of implying a healthy DB.
+    const storage = "in_memory";
+    const body = {
+      status: degraded ? ("degraded" as const) : ("ok" as const),
       mode: config.useMockProviders ? "fixture" : "live",
-    });
+      storage,
+      providers,
+      activeTrackers: trackingService.getActiveTrackerCount(),
+      uptimeSeconds: Math.round(process.uptime()),
+      shareSecretConfigured: config.shareTokenSecret !== "",
+    };
+    return reply.status(200).send(ok(req, body));
   });
 
   // 1. Train Search
@@ -223,12 +266,25 @@ export async function buildApp(
         .send(fail(req, "VALIDATION_ERROR", "Invalid journey ID", false));
     }
 
-    reply.raw.writeHead(200, {
+    // Echo the caller's origin when it is on the allow list instead of always
+    // sending WEB_ORIGIN; a hard-coded value silently broke EventSource from
+    // any other permitted origin (e.g. http://127.0.0.1:3000).
+    const requestOrigin = req.headers.origin;
+    const sseOrigin = requestOrigin ?? config.webOrigin;
+    const headers: Record<string, string> = {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
-      "Access-Control-Allow-Origin": config.webOrigin,
-    });
+      "X-Accel-Buffering": "no",
+    };
+    if (sseOrigin) {
+      headers["Access-Control-Allow-Origin"] = sseOrigin;
+      headers["Vary"] = "Origin";
+      headers["Access-Control-Allow-Credentials"] = "true";
+    }
+    reply.hijack();
+    reply.raw.writeHead(200, headers);
+    reply.raw.write("retry: 3000\n\n");
 
     const unsubscribe = await trackingService.subscribe(journeyId, (event) => {
       reply.raw.write(`id: ${event.sequence}\n`);
@@ -242,10 +298,15 @@ export async function buildApp(
       );
     }, 20_000);
 
-    req.raw.on("close", () => {
+    let closed = false;
+    const teardown = () => {
+      if (closed) return;
+      closed = true;
       clearInterval(heartbeat);
       unsubscribe();
-    });
+    };
+    req.raw.on("close", teardown);
+    req.raw.on("error", teardown);
 
     return reply;
   });
@@ -278,8 +339,10 @@ export async function buildApp(
         .status(400)
         .send(fail(req, "VALIDATION_ERROR", "Invalid journey ID", false));
     }
+    // getRoute is served from the route cache whenever it is warm, but the
+    // adapter does not report whether that call was a hit, so do not claim one.
     const route = await journeyService.getRoute(journeyId);
-    return ok(req, route, { cache: "hit" });
+    return ok(req, route);
   });
 
   // 7. Analytics
@@ -322,7 +385,7 @@ export async function buildApp(
     }
     const places = await journeyService.getPlaces(
       journeyId,
-      parsedQuery.data.categories as GeoFeatureCategory[],
+      expandPlacesLayers(parsedQuery.data.categories),
       parsedQuery.data.maxDistanceKm
     );
     return ok(req, places);
@@ -336,7 +399,19 @@ export async function buildApp(
         .status(400)
         .send(fail(req, "VALIDATION_ERROR", "Invalid share payload", false));
     }
-    const sessionId = (req.headers["x-session-id"] as string | undefined) ?? "guest";
+    const sessionId = readSessionId(req);
+    if (!sessionId) {
+      return reply
+        .status(401)
+        .send(
+          fail(
+            req,
+            "UNAUTHORIZED",
+            "An x-session-id header is required to create a share link.",
+            false
+          )
+        );
+    }
     const share = shareService.createShare(
       parsed.data.journeyId,
       sessionId,
@@ -366,54 +441,166 @@ export async function buildApp(
 
   app.delete("/api/v1/shares/:token", async (req, reply) => {
     const { token } = req.params as { token: string };
-    const sessionId = req.headers["x-session-id"] as string | undefined;
-    const revoked = shareService.revokeShare(token, sessionId);
-    if (!revoked) {
+    const sessionId = readSessionId(req);
+    if (!sessionId) {
+      // Previously an omitted header skipped the ownership check entirely,
+      // letting any anonymous caller revoke any share link.
+      return reply
+        .status(401)
+        .send(
+          fail(
+            req,
+            "UNAUTHORIZED",
+            "An x-session-id header is required to revoke a share link.",
+            false
+          )
+        );
+    }
+    const result = shareService.revokeShare(token, sessionId);
+    if (result === "not_found") {
       return reply
         .status(404)
-        .send(fail(req, "NOT_FOUND", "Share link not found or unauthorized", false));
+        .send(fail(req, "NOT_FOUND", "Share link not found", false));
+    }
+    if (result === "forbidden") {
+      return reply
+        .status(403)
+        .send(fail(req, "FORBIDDEN", "You do not own this share link.", false));
     }
     return ok(req, { revoked: true });
   });
 
   // 11. Authenticated User Preferences / Favourites / Recents
-  const resolveUserId = (req: { headers: Record<string, unknown> }) =>
-    (req.headers["x-user-id"] as string | undefined) ?? "demo-user";
+  //
+  // Identity is a client-supplied x-user-id header. That is NOT authentication —
+  // it is a placeholder until real auth lands — but the endpoints at least
+  // refuse anonymous calls (previously every caller silently shared the
+  // "demo-user" account) and validate every write.
+  function readUserId(req: { headers: Record<string, unknown> }): string | null {
+    const header = req.headers["x-user-id"];
+    if (typeof header !== "string") return null;
+    const trimmed = header.trim();
+    return /^[A-Za-z0-9_.:-]{1,64}$/.test(trimmed) ? trimmed : null;
+  }
 
-  app.get("/api/v1/me", async (req) => ok(req, userService.getProfile(resolveUserId(req))));
-  app.patch("/api/v1/me/preferences", async (req) =>
-    ok(req, userService.updatePreferences(resolveUserId(req), (req.body as Record<string, unknown>) ?? {}))
-  );
-  app.get("/api/v1/me/favourites", async (req) =>
-    ok(req, { items: userService.listFavourites(resolveUserId(req)) })
-  );
-  app.post("/api/v1/me/favourites", async (req) =>
-    ok(req, {
-      items: userService.addFavourite(
-        resolveUserId(req),
-        req.body as Parameters<UserService["addFavourite"]>[1]
-      ),
-    })
-  );
-  app.delete("/api/v1/me/favourites/:trainNumber", async (req) => {
-    const { trainNumber } = req.params as { trainNumber: string };
-    return ok(req, { items: userService.removeFavourite(resolveUserId(req), trainNumber) });
+  function requireUser(
+    req: { headers: Record<string, unknown> },
+    reply: { status: (code: number) => { send: (payload: unknown) => unknown } },
+    requestId: string
+  ): string | null {
+    const userId = readUserId(req);
+    if (!userId) {
+      reply
+        .status(401)
+        .send(
+          fail(
+            { requestId },
+            "UNAUTHORIZED",
+            "An x-user-id header is required for account endpoints.",
+            false
+          )
+        );
+      return null;
+    }
+    return userId;
+  }
+
+  app.get("/api/v1/me", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    return ok(req, userService.getProfile(userId));
   });
-  app.get("/api/v1/me/recent-searches", async (req) =>
-    ok(req, { items: userService.listRecents(resolveUserId(req)) })
-  );
-  app.post("/api/v1/me/recent-searches", async (req) =>
-    ok(req, {
-      items: userService.upsertRecent(
-        resolveUserId(req),
-        req.body as Parameters<UserService["upsertRecent"]>[1]
-      ),
-    })
-  );
-  app.delete("/api/v1/me/recent-searches", async (req) => {
+
+  app.patch("/api/v1/me/preferences", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    const parsed = updatePreferencesBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .status(400)
+        .send(
+          fail(
+            req,
+            "VALIDATION_ERROR",
+            parsed.error.issues[0]?.message ?? "Invalid preferences payload",
+            false
+          )
+        );
+    }
+    return ok(req, userService.updatePreferences(userId, parsed.data));
+  });
+
+  app.get("/api/v1/me/favourites", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    return ok(req, { items: userService.listFavourites(userId) });
+  });
+
+  app.post("/api/v1/me/favourites", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    const parsed = favouriteTrainBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .status(400)
+        .send(
+          fail(
+            req,
+            "VALIDATION_ERROR",
+            parsed.error.issues[0]?.message ?? "Invalid favourite payload",
+            false
+          )
+        );
+    }
+    const item: FavouriteTrainItem = {
+      trainNumber: parsed.data.trainNumber,
+      trainName: parsed.data.trainName,
+      origin: parsed.data.origin,
+      destination: parsed.data.destination,
+      category: parsed.data.category ?? null,
+      addedAt: parsed.data.addedAt,
+    };
+    return ok(req, { items: userService.addFavourite(userId, item) });
+  });
+
+  app.delete("/api/v1/me/favourites/:trainNumber", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    const { trainNumber } = req.params as { trainNumber: string };
+    return ok(req, { items: userService.removeFavourite(userId, trainNumber) });
+  });
+
+  app.get("/api/v1/me/recent-searches", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    return ok(req, { items: userService.listRecents(userId) });
+  });
+
+  app.post("/api/v1/me/recent-searches", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
+    const parsed = recentSearchBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .status(400)
+        .send(
+          fail(
+            req,
+            "VALIDATION_ERROR",
+            parsed.error.issues[0]?.message ?? "Invalid recent search payload",
+            false
+          )
+        );
+    }
+    return ok(req, { items: userService.upsertRecent(userId, parsed.data) });
+  });
+
+  app.delete("/api/v1/me/recent-searches", async (req, reply) => {
+    const userId = requireUser(req, reply, req.requestId);
+    if (!userId) return reply;
     const q = req.query as { trainNumber?: string; journeyDate?: string };
     return ok(req, {
-      items: userService.removeRecent(resolveUserId(req), q.trainNumber, q.journeyDate),
+      items: userService.removeRecent(userId, q.trainNumber, q.journeyDate),
     });
   });
 

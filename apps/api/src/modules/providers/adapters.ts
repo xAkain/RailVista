@@ -294,10 +294,38 @@ export class HttpRailRadarProvider implements TrainProvider {
         res.status >= 500
       );
     }
-    const json = (await res.json()) as { success?: boolean; data?: T } & T;
-    return (json && typeof json === "object" && "data" in json && json.data !== undefined
-      ? json.data
-      : json) as T;
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      throw new ProviderError(
+        "UPSTREAM_UNAVAILABLE",
+        "Live train telemetry returned a malformed response",
+        true
+      );
+    }
+    if (!json || typeof json !== "object") {
+      throw new ProviderError(
+        "UPSTREAM_UNAVAILABLE",
+        "Live train telemetry returned an empty response",
+        true
+      );
+    }
+    const envelope = json as { success?: unknown; data?: unknown; message?: unknown };
+    // RailRadar signals application-level failures with HTTP 200 + success:false.
+    // Returning that body as T used to make callers read fields off the wrong
+    // object and emit a bogus "unknown" run instead of a real error.
+    if (envelope.success === false) {
+      const message =
+        typeof envelope.message === "string" && envelope.message.trim()
+          ? `Upstream rejected the request: ${envelope.message}`
+          : "Upstream rejected the request";
+      throw new ProviderError("UPSTREAM_UNAVAILABLE", message, false);
+    }
+    if ("data" in envelope && envelope.data !== undefined) {
+      return envelope.data as T;
+    }
+    return json as T;
   }
 
   async searchTrains(query: string, options?: { limit?: number }): Promise<TrainSearchResult[]> {
@@ -333,7 +361,23 @@ export class HttpRailRadarProvider implements TrainProvider {
       "getLiveRun"
     );
 
-    const status = mapRailRadarStatus(raw.status);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new ProviderError(
+        "UPSTREAM_UNAVAILABLE",
+        "Live train telemetry returned an unexpected payload",
+        true
+      );
+    }
+    const rawStatus = typeof raw.status === "string" ? raw.status : null;
+    if (!rawStatus && !raw.currentLocation && !Array.isArray(raw.route)) {
+      throw new ProviderError(
+        "UPSTREAM_UNAVAILABLE",
+        "Live train telemetry payload contained no run data",
+        true
+      );
+    }
+
+    const status = mapRailRadarStatus(rawStatus);
     const hasGps =
       raw.currentLocation?.lat != null &&
       raw.currentLocation?.lng != null &&
@@ -343,8 +387,8 @@ export class HttpRailRadarProvider implements TrainProvider {
     const coveredKm = raw.currentLocation?.distanceFromOriginKm ?? null;
     const totalKm = raw.train?.distance ?? null;
 
-    const exceptions: TrainException[] = (raw.exceptions ?? [])
-      .filter((ex) => ex.message)
+    const exceptions: TrainException[] = (Array.isArray(raw.exceptions) ? raw.exceptions : [])
+      .filter((ex) => ex && typeof ex.message === "string" && ex.message.trim())
       .map((ex) => ({
         type: (ex.type as TrainException["type"]) ?? "other",
         message: ex.message!,
@@ -378,7 +422,9 @@ export class HttpRailRadarProvider implements TrainProvider {
       nextStopSequence: raw.nextHalt?.sequence ?? null,
       coveredKm,
       totalKm,
-      stopUpdates: (raw.route ?? []).map((stop) => ({
+      stopUpdates: (Array.isArray(raw.route) ? raw.route : [])
+        .filter((stop) => stop && typeof stop === "object" && stop.sequence != null)
+        .map((stop) => ({
         sequence: stop.sequence,
         isHalt: Boolean(stop.isHalt),
         distanceFromOriginKm: stop.distance ?? null,
@@ -411,7 +457,23 @@ export class HttpRailRadarProvider implements TrainProvider {
       "getSchedule"
     );
 
-    const stops: JourneyStop[] = (raw.route ?? []).map((stop) => ({
+    if (!raw || typeof raw !== "object" || !raw.train || !raw.train.number) {
+      throw new ProviderError(
+        "UPSTREAM_UNAVAILABLE",
+        "Train details payload was missing the train identity",
+        true
+      );
+    }
+
+    const stops: JourneyStop[] = (Array.isArray(raw.route) ? raw.route : [])
+      .filter(
+        (stop) =>
+          stop &&
+          typeof stop === "object" &&
+          stop.station &&
+          typeof stop.station.code === "string"
+      )
+      .map((stop) => ({
       station: {
         code: stop.station.code,
         name: stop.station.name,
@@ -465,13 +527,21 @@ export class HttpRailRadarProvider implements TrainProvider {
     const raw = await this.requestJson<{
       geojson?: { geometry?: GeoJsonLineString };
       geometry?: GeoJsonLineString;
+      totalDistanceKm?: number | null;
+      distance?: number | null;
     }>(`/trains/${encodeURIComponent(trainNumber)}/route`, "getRouteGeometry");
 
-    const geometry = raw.geojson?.geometry ?? raw.geometry ?? null;
+    const geometry = raw?.geojson?.geometry ?? raw?.geometry ?? null;
+    const providerDistance =
+      typeof raw?.totalDistanceKm === "number" && Number.isFinite(raw.totalDistanceKm)
+        ? raw.totalDistanceKm
+        : typeof raw?.distance === "number" && Number.isFinite(raw.distance)
+          ? raw.distance
+          : null;
     return {
       geometry,
       geometrySource: geometry ? "rail_track" : "station_fallback",
-      totalDistanceKm: null,
+      totalDistanceKm: providerDistance,
       updatedAt: new Date().toISOString(),
     };
   }
@@ -717,15 +787,19 @@ export class AdaptiveGeoFeatureProvider implements GeoFeatureProvider {
     );
 
     if (this.config.useMockProviders) {
+      const boundedMaxKm = Number.isFinite(maxDistanceKm) ? Math.max(0, maxDistanceKm) : 0;
       return FIXTURE_GEO_FEATURES.filter((feature) => {
         if (!normalizedCats.has(feature.category)) return false;
-        if ((feature.distanceFromRouteKm ?? 99) > maxDistanceKm) return false;
+        // Fixture records carry a pre-computed distance from the route; apply
+        // the requested radius instead of silently ignoring it.
+        const distanceKm = feature.distanceFromRouteKm;
+        if (distanceKm != null && distanceKm > boundedMaxKm) return false;
         if (!feature.coordinate) return true;
         return routeGeometry.coordinates.some(
           ([lng, lat]) =>
             distanceKmBetween(feature.coordinate!, { lat, lng }) <= 260
         );
-      });
+      }).map((feature) => ({ ...feature }));
     }
 
     // Use a tighter bbox around the middle portion of the route to keep public Overpass fast

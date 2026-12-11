@@ -2,7 +2,7 @@
   "name": "railvista",
   "private": true,
   "version": "1.0.0",
-  "description": "RailVista — Map-first live train journey companion for Indian passenger rail",
+  "description": "RailVista \u2014 Map-first live train journey companion for Indian passenger rail",
   "scripts": {
     "dev": "pnpm --parallel --filter ./apps/* dev",
     "dev:api": "pnpm --filter @railvista/api dev",
@@ -10,7 +10,10 @@
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "verify": "pnpm typecheck && pnpm test && pnpm build",
+    "format:check": "echo \"No formatter configured yet\""
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
@@ -19,7 +22,7 @@
     "vitest": "^3.0.5"
   },
   "engines": {
-    "node": ">=20.0.0",
+    "node": ">=20.12.0",
     "pnpm": ">=9.0.0"
   }
 }

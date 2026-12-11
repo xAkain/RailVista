@@ -240,14 +240,17 @@ export interface RouteWeatherResponse {
   updatedAt: string;
 }
 
-export type GeoFeatureCategory =
-  | "water"
-  | "terrain"
-  | "bridge"
-  | "tunnel"
-  | "attraction"
-  | "settlement"
-  | "other";
+export const GEO_FEATURE_CATEGORIES = [
+  "water",
+  "terrain",
+  "bridge",
+  "tunnel",
+  "attraction",
+  "settlement",
+  "other",
+] as const;
+
+export type GeoFeatureCategory = (typeof GEO_FEATURE_CATEGORIES)[number];
 
 export interface GeoFeature {
   source: "openstreetmap";
@@ -331,6 +334,8 @@ export interface ApiErrorResponse {
   error: {
     code:
       | "VALIDATION_ERROR"
+      | "UNAUTHORIZED"
+      | "FORBIDDEN"
       | "NOT_FOUND"
       | "RATE_LIMITED"
       | "SHARE_EXPIRED"
@@ -389,18 +394,116 @@ export const createShareBodySchema = z.object({
   expiresInHours: z.coerce.number().int().min(1).max(48).default(24),
 });
 
+/**
+ * Layers accepted on the places query. These mirror `GeoFeatureCategory` except
+ * that `infrastructure` is the public-facing group for bridge/tunnel features
+ * (the UI toggles a single "Bridges & Tunnels" switch).
+ */
+export const PLACES_LAYERS = [
+  "water",
+  "terrain",
+  "infrastructure",
+  // "bridge" and "tunnel" are accepted as finer-grained aliases of
+  // "infrastructure" because the web client requests them directly.
+  "bridge",
+  "tunnel",
+  "attraction",
+  "settlement",
+] as const;
+
+export type PlacesLayer = (typeof PLACES_LAYERS)[number];
+
+export const DEFAULT_PLACES_LAYERS: PlacesLayer[] = [
+  "water",
+  "terrain",
+  "infrastructure",
+  "attraction",
+];
+
+/** Expand public layer names into the feature categories the providers understand. */
+export function expandPlacesLayers(layers: readonly PlacesLayer[]): GeoFeatureCategory[] {
+  const out = new Set<GeoFeatureCategory>();
+  for (const layer of layers) {
+    if (layer === "infrastructure") {
+      out.add("bridge");
+      out.add("tunnel");
+    } else {
+      out.add(layer);
+    }
+  }
+  return Array.from(out);
+}
+
 export const placesQuerySchema = z.object({
   categories: z
     .string()
     .optional()
-    .transform((val) =>
-      val
-        ? val
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : ["water", "terrain", "infrastructure", "attractions"]
-    ),
+    .transform((val, ctx): PlacesLayer[] => {
+      if (!val || val.trim() === "") return [...DEFAULT_PLACES_LAYERS];
+      const allowed = new Set<string>(PLACES_LAYERS);
+      const layers: PlacesLayer[] = [];
+      for (const raw of val.split(",")) {
+        const layer = raw.trim().toLowerCase();
+        if (!layer) continue;
+        if (!allowed.has(layer)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `Unknown place layer "${layer}". Expected one of: ${PLACES_LAYERS.join(", ")}`,
+          });
+          return z.NEVER;
+        }
+        if (!layers.includes(layer as PlacesLayer)) layers.push(layer as PlacesLayer);
+      }
+      return layers.length > 0 ? layers : [...DEFAULT_PLACES_LAYERS];
+    }),
   near: z.enum(["route", "current"]).default("route"),
   maxDistanceKm: z.coerce.number().min(0.5).max(10).default(3),
 });
+
+const stationSchema = z.object({
+  code: z.string().trim().min(1).max(12),
+  name: z.string().trim().min(1).max(120),
+  city: z.string().trim().max(120).nullable().optional(),
+  coordinate: z
+    .object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) })
+    .nullable()
+    .optional(),
+});
+
+export const favouriteTrainBodySchema = z.object({
+  trainNumber: z.string().trim().min(1).max(20),
+  trainName: z.string().trim().min(1).max(160),
+  origin: stationSchema,
+  destination: stationSchema,
+  category: z.string().trim().max(60).nullable().optional(),
+  addedAt: z.string().datetime({ offset: true }),
+});
+
+export const recentSearchBodySchema = z.object({
+  trainNumber: z.string().trim().min(1).max(20),
+  trainName: z.string().trim().min(1).max(160),
+  origin: stationSchema,
+  destination: stationSchema,
+  journeyDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Journey date must be YYYY-MM-DD"),
+  lastOpenedAt: z.string().datetime({ offset: true }),
+});
+
+export const mapLayersSchema = z.object({
+  water: z.boolean(),
+  terrain: z.boolean(),
+  infrastructure: z.boolean(),
+  attractions: z.boolean(),
+  settlements: z.boolean(),
+  weather: z.boolean(),
+});
+
+export const updatePreferencesBodySchema = z
+  .object({
+    theme: z.enum(["light", "dark", "system"]).optional(),
+    mapTheme: z.enum(["dark", "light"]).optional(),
+    units: z.enum(["metric", "imperial"]).optional(),
+    reducedMotion: z.boolean().optional(),
+    mapLayers: mapLayersSchema.partial().optional(),
+    language: z.string().trim().min(2).max(10).optional(),
+  })
+  .strict();
