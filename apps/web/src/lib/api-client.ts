@@ -12,9 +12,10 @@ import type {
   TrainSearchResult,
 } from "@railvista/contracts";
 
-const DEFAULT_API_BASE = "http://localhost:4000/api/v1";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? DEFAULT_API_BASE;
+// Use the web origin by default. This works in local development and hosted
+// previews alike; Next.js proxies /api/v1 to the API server (see next.config.ts).
+// Set NEXT_PUBLIC_API_BASE_URL only when intentionally calling a public API URL.
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "/api/v1";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
