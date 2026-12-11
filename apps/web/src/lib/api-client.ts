@@ -12,10 +12,10 @@ import type {
   TrainSearchResult,
 } from "@railvista/contracts";
 
-// Use the web origin by default. This works in local development and hosted
-// previews alike; Next.js proxies /api/v1 to the API server (see next.config.ts).
-// Set NEXT_PUBLIC_API_BASE_URL only when intentionally calling a public API URL.
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "/api/v1";
+// Always use the same-origin endpoint. The Next.js rewrite proxies it to the
+// API server, so a stale NEXT_PUBLIC_API_BASE_URL (often localhost in old .env
+// files) cannot send browser requests to an unreachable host.
+const API_BASE = "/api/v1";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -86,6 +86,11 @@ async function fetchApi<T>(path: string, init?: RequestInit): Promise<T> {
       },
     });
   } catch {
+    // Preserve caller cancellation so debounced searches don't report a false
+    // outage when the user types another character before the request finishes.
+    if (controller.signal.aborted && callerSignal?.aborted) {
+      throw new DOMException("The request was aborted", "AbortError");
+    }
     // Network failure, DNS failure, CORS rejection or timeout.
     throw new ApiClientError(
       "UPSTREAM_UNAVAILABLE",
