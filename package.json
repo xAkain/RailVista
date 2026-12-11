@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "pnpm build:libs && pnpm --parallel --filter \"./apps/*\" dev",
     "dev:api": "pnpm build:libs && pnpm --filter @railvista/api dev",
-    "dev:web": "pnpm --filter @railvista/web dev",
+    "dev:web": "pnpm build:libs && pnpm --filter @railvista/web dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm build:libs && pnpm -r typecheck",
     "test": "vitest run",
